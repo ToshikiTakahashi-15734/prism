@@ -295,3 +295,126 @@ pub fn assess_risk(pr: &PullRequest, analysis: &Analysis) -> RiskLevel {
         RiskLevel::Low
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_logic_by_extension() {
+        assert_eq!(classify("src/main.rs"), Category::Logic);
+        assert_eq!(classify("app/components/Foo.tsx"), Category::Logic);
+        assert_eq!(classify("pkg/handler.go"), Category::Logic);
+        assert_eq!(classify("lib/foo.py"), Category::Logic);
+    }
+
+    #[test]
+    fn classify_test_takes_priority_over_logic() {
+        assert_eq!(classify("src/foo_test.rs"), Category::Test);
+        assert_eq!(classify("app/__tests__/foo.tsx"), Category::Test);
+        assert_eq!(classify("internal/handler_test.go"), Category::Test);
+        assert_eq!(classify("src/foo.test.ts"), Category::Test);
+        assert_eq!(classify("spec/models/user_spec.rb"), Category::Test);
+    }
+
+    #[test]
+    fn classify_build_files() {
+        assert_eq!(classify("Cargo.toml"), Category::Build);
+        assert_eq!(classify("package.json"), Category::Build);
+        assert_eq!(classify(".github/workflows/ci.yml"), Category::Build);
+        assert_eq!(classify("Dockerfile"), Category::Build);
+        assert_eq!(classify("Makefile"), Category::Build);
+    }
+
+    #[test]
+    fn classify_config_files() {
+        assert_eq!(classify("config/app.yaml"), Category::Config);
+        assert_eq!(classify(".eslintrc.json"), Category::Config);
+        assert_eq!(classify("tsconfig.json"), Category::Config);
+    }
+
+    #[test]
+    fn classify_docs_and_assets() {
+        assert_eq!(classify("README.md"), Category::Docs);
+        assert_eq!(classify("docs/intro.mdx"), Category::Docs);
+        assert_eq!(classify("public/logo.svg"), Category::Asset);
+        assert_eq!(classify("assets/banner.png"), Category::Asset);
+    }
+
+    #[test]
+    fn classify_falls_back_to_other() {
+        assert_eq!(classify("unknown.xyz"), Category::Other);
+        assert_eq!(classify("no_extension"), Category::Other);
+    }
+
+    fn make_pr(changed_files: u64, files: Vec<PrFile>) -> PullRequest {
+        let additions: u64 = files.iter().map(|f| f.additions).sum();
+        let deletions: u64 = files.iter().map(|f| f.deletions).sum();
+        PullRequest {
+            number: 1,
+            title: String::new(),
+            author: crate::fetcher::Author {
+                login: "u".into(),
+            },
+            base_ref: "main".into(),
+            head_ref: "feat".into(),
+            state: "OPEN".into(),
+            body: String::new(),
+            url: String::new(),
+            additions,
+            deletions,
+            changed_files,
+            files,
+            milestone: None,
+        }
+    }
+
+    #[test]
+    fn risk_low_when_balanced() {
+        let pr = make_pr(
+            3,
+            vec![
+                PrFile {
+                    path: "src/lib.rs".into(),
+                    additions: 30,
+                    deletions: 5,
+                },
+                PrFile {
+                    path: "src/lib_test.rs".into(),
+                    additions: 50,
+                    deletions: 0,
+                },
+            ],
+        );
+        let a = analyze(&pr);
+        assert!(matches!(assess_risk(&pr, &a), RiskLevel::Low));
+    }
+
+    #[test]
+    fn risk_medium_when_logic_without_tests() {
+        let pr = make_pr(
+            2,
+            vec![PrFile {
+                path: "src/lib.rs".into(),
+                additions: 150,
+                deletions: 5,
+            }],
+        );
+        let a = analyze(&pr);
+        assert!(matches!(assess_risk(&pr, &a), RiskLevel::Medium));
+    }
+
+    #[test]
+    fn risk_high_when_big_and_no_tests() {
+        let pr = make_pr(
+            35,
+            vec![PrFile {
+                path: "src/lib.rs".into(),
+                additions: 900,
+                deletions: 200,
+            }],
+        );
+        let a = analyze(&pr);
+        assert!(matches!(assess_risk(&pr, &a), RiskLevel::High));
+    }
+}
