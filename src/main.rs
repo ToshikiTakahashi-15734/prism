@@ -2,6 +2,7 @@ mod analyzer;
 mod config;
 mod fetcher;
 mod inspect;
+mod iterate;
 mod llm;
 mod perspective;
 mod renderer;
@@ -69,6 +70,29 @@ enum Commands {
         #[command(subcommand)]
         action: PerspectiveCmd,
     },
+
+    /// 観点でレビュー → claude CLI で修正 → push → PR、を収束まで反復する
+    Iterate {
+        /// 観点名
+        #[arg(long, value_name = "NAME")]
+        perspective: String,
+
+        /// 最大反復回数
+        #[arg(long, default_value_t = 5)]
+        max_iter: u32,
+
+        /// push を行わない (ローカルコミットのみ)
+        #[arg(long)]
+        no_push: bool,
+
+        /// PR 作成を行わない
+        #[arg(long)]
+        no_pr: bool,
+
+        /// 修正フェーズをスキップし、レビュー結果のみを表示する
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -128,6 +152,19 @@ fn main() -> Result<()> {
             with_diff,
         ),
         Some(Commands::Perspectives { action }) => run_perspective_cmd(action),
+        Some(Commands::Iterate {
+            perspective,
+            max_iter,
+            no_push,
+            no_pr,
+            dry_run,
+        }) => iterate::run(iterate::IterateOptions {
+            perspective_name: &perspective,
+            max_iter,
+            no_push,
+            no_pr,
+            dry_run,
+        }),
         None => {
             let Some(target) = cli.target.as_deref() else {
                 bail!(
