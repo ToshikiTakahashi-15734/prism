@@ -19,6 +19,8 @@ pub struct LlmConfig {
     pub max_file_bytes: usize,
     #[serde(default = "default_max_files")]
     pub max_files: usize,
+    #[serde(default = "default_max_diff_bytes")]
+    pub max_diff_bytes: usize,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -39,6 +41,10 @@ fn default_max_files() -> usize {
     20
 }
 
+fn default_max_diff_bytes() -> usize {
+    40_000
+}
+
 fn default_timeout_secs() -> u64 {
     600
 }
@@ -50,6 +56,7 @@ impl Default for LlmConfig {
             model: default_model(),
             max_file_bytes: default_max_file_bytes(),
             max_files: default_max_files(),
+            max_diff_bytes: default_max_diff_bytes(),
             timeout_secs: default_timeout_secs(),
         }
     }

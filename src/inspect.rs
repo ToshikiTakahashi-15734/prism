@@ -48,7 +48,12 @@ fn system_prompt(p: &Perspective) -> String {
         "あなたはGitHub Pull Requestのコードレビュアーです。\n\
          以下の『観点』に厳密に従ってPRをレビューしてください。\n\
          憶測でファイルや関数の存在を断定せず、提示された情報の範囲で答えてください。\n\
-         日本語で簡潔に出力してください。\n\
+         \n\
+         # 出力ルール\n\
+         - 日本語で簡潔に。重要度順の箇条書きで指摘する。\n\
+         - 各指摘は1〜3行にまとめ、可能な限り「該当ファイル:該当範囲」を添える。\n\
+         - 余計な前置きや結論サマリは書かず、本題のみ。\n\
+         - 改善余地が無いと判断した場合は最初に一行で `指摘なし` と書いて終了。\n\
          \n\
          === 観点: {} ===\n{}",
         p.effective_name(),
@@ -65,7 +70,16 @@ fn build_user_prompt(input: &InspectionInput) -> Result<PromptParts> {
     let mut buf = String::new();
     let mut included_files = Vec::new();
 
-    buf.push_str("# PR メタ情報\n");
+    buf.push_str(&format!(
+        "# サマリ\nPR #{} ({}): {} files changed (+{} / -{}).\n",
+        input.pr.number,
+        input.pr.title,
+        input.pr.changed_files,
+        input.pr.additions,
+        input.pr.deletions,
+    ));
+
+    buf.push_str("\n# PR メタ情報\n");
     buf.push_str(&format!("- 番号: #{}\n", input.pr.number));
     buf.push_str(&format!("- タイトル: {}\n", input.pr.title));
     buf.push_str(&format!("- 作成者: @{}\n", input.pr.author.login));
@@ -74,10 +88,6 @@ fn build_user_prompt(input: &InspectionInput) -> Result<PromptParts> {
         input.pr.base_ref, input.pr.head_ref
     ));
     buf.push_str(&format!("- 状態: {}\n", input.pr.state));
-    buf.push_str(&format!(
-        "- 変更ファイル: {} / +{} -{}\n",
-        input.pr.changed_files, input.pr.additions, input.pr.deletions
-    ));
     if !input.pr.body.trim().is_empty() {
         buf.push_str("\n## PR本文\n");
         buf.push_str(input.pr.body.trim());
@@ -114,10 +124,11 @@ fn build_user_prompt(input: &InspectionInput) -> Result<PromptParts> {
         }
     };
     if !diff.is_empty() {
-        let max = 40_000usize;
+        let max = input.config.llm.max_diff_bytes;
         buf.push_str("\n# Diff\n```diff\n");
         if diff.len() > max {
-            buf.push_str(&diff[..max]);
+            let cut = floor_char_boundary(&diff, max);
+            buf.push_str(&diff[..cut]);
             buf.push_str("\n... (truncated)\n");
         } else {
             buf.push_str(&diff);
@@ -271,14 +282,19 @@ fn truncate(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = floor_char_boundary(s, max_bytes);
     let mut out = String::with_capacity(end + 32);
     out.push_str(&s[..end]);
     out.push_str("\n... (truncated)");
     out
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 fn lang_hint(path: &str) -> &'static str {
