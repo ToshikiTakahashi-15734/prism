@@ -9,9 +9,13 @@ clap = { version = "4.5", features = ["derive"] }
 colored = "2.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
+toml = "0.8"
 anyhow = "1.0"
 regex = "1.10"
 dialoguer = { version = "0.11", features = ["fuzzy-select"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+dirs = "5"
 
 [profile.release]
 opt-level = 3
