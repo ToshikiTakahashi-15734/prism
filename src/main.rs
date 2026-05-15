@@ -1,5 +1,9 @@
 mod analyzer;
+mod config;
 mod fetcher;
+mod inspect;
+mod llm;
+mod perspective;
 mod renderer;
 
 use anyhow::{Context, Result, bail};
@@ -20,6 +24,10 @@ struct Cli {
     /// diffの本文も表示する
     #[arg(long)]
     with_diff: bool,
+
+    /// 観点(perspective)名を指定してLLMで分析する
+    #[arg(long, value_name = "NAME")]
+    perspective: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -45,6 +53,46 @@ enum Commands {
         /// 選択後にブランチ切り替え (gh pr checkout) を行う
         #[arg(long)]
         checkout: bool,
+
+        /// 選択後の分析にLLM観点分析を含める
+        #[arg(long, value_name = "NAME")]
+        perspective: Option<String>,
+    },
+
+    /// 観点(perspective)を管理する
+    #[command(alias = "perspective")]
+    Perspectives {
+        #[command(subcommand)]
+        action: PerspectiveCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PerspectiveCmd {
+    /// 観点の一覧を表示する
+    List,
+    /// 観点の中身を表示する
+    Show {
+        /// 観点名
+        name: String,
+    },
+    /// 観点を新規作成する (テンプレートを書き出し、エディタで開く)
+    New {
+        /// 観点名 (英数字とハイフン推奨)
+        name: String,
+        /// 作成後にエディタを起動しない
+        #[arg(long)]
+        no_edit: bool,
+    },
+    /// 既存の観点を $EDITOR で開く
+    Edit {
+        /// 観点名
+        name: String,
+    },
+    /// 観点ファイルのパスを表示する
+    Path {
+        /// 観点名 (省略時は観点ディレクトリのパス)
+        name: Option<String>,
     },
 }
 
@@ -58,14 +106,23 @@ fn main() -> Result<()> {
             author,
             no_pick,
             checkout,
-        }) => run_list(&state, limit, author.as_deref(), no_pick, checkout),
+            perspective,
+        }) => run_list(
+            &state,
+            limit,
+            author.as_deref(),
+            no_pick,
+            checkout,
+            perspective.as_deref(),
+        ),
+        Some(Commands::Perspectives { action }) => run_perspective_cmd(action),
         None => {
             let Some(target) = cli.target.as_deref() else {
                 bail!(
                     "PRを指定してください。\n例: prism 123 / prism <branch>\n一覧表示: prism list"
                 );
             };
-            run_analyze(target, cli.with_diff)?;
+            run_analyze(target, cli.with_diff, cli.perspective.as_deref())?;
             Ok(())
         }
     }
@@ -77,6 +134,7 @@ fn run_list(
     author: Option<&str>,
     no_pick: bool,
     checkout: bool,
+    perspective_name: Option<&str>,
 ) -> Result<()> {
     let prs = fetcher::fetch_pr_list(state, limit, author)?;
 
@@ -118,7 +176,7 @@ fn run_list(
     };
 
     let target = prs[idx].number.to_string();
-    run_analyze(&target, false)?;
+    run_analyze(&target, false, perspective_name)?;
 
     if checkout {
         fetcher::checkout_pr(&target)?;
@@ -127,12 +185,29 @@ fn run_list(
     Ok(())
 }
 
-fn run_analyze(target: &str, with_diff: bool) -> Result<()> {
+fn run_analyze(target: &str, with_diff: bool, perspective_name: Option<&str>) -> Result<()> {
     let pr = fetcher::fetch_pr(target)?;
     let analysis = analyzer::analyze(&pr);
     let risk = analyzer::assess_risk(&pr, &analysis);
 
     renderer::render(&pr, &analysis, risk);
+
+    if let Some(name) = perspective_name {
+        let cfg = config::load()?;
+        let p = perspective::load(name)?;
+        eprintln!(
+            "  LLM分析中... (model={}, endpoint={})",
+            p.frontmatter.model.as_deref().unwrap_or(cfg.llm.model.as_str()),
+            cfg.llm.endpoint,
+        );
+        let result = inspect::run(inspect::InspectionInput {
+            pr: &pr,
+            analysis: &analysis,
+            perspective: &p,
+            config: &cfg,
+        })?;
+        renderer::render_inspection(&p, &result);
+    }
 
     if with_diff {
         let diff = fetcher::fetch_diff(target)?;
@@ -140,5 +215,39 @@ fn run_analyze(target: &str, with_diff: bool) -> Result<()> {
         println!("{}", diff);
     }
 
+    Ok(())
+}
+
+fn run_perspective_cmd(action: PerspectiveCmd) -> Result<()> {
+    match action {
+        PerspectiveCmd::List => {
+            let list = perspective::list()?;
+            renderer::render_perspective_list(&list);
+        }
+        PerspectiveCmd::Show { name } => {
+            let p = perspective::load(&name)?;
+            renderer::render_perspective_show(&p);
+        }
+        PerspectiveCmd::New { name, no_edit } => {
+            let path = perspective::create(&name)?;
+            println!("作成しました: {}", path.display());
+            if !no_edit {
+                perspective::open_editor(&path)?;
+            }
+        }
+        PerspectiveCmd::Edit { name } => {
+            perspective::edit(&name)?;
+        }
+        PerspectiveCmd::Path { name } => match name {
+            Some(n) => {
+                let p = perspective::load(&n)?;
+                println!("{}", p.path.display());
+            }
+            None => {
+                let dir = config::perspectives_dir()?;
+                println!("{}", dir.display());
+            }
+        },
+    }
     Ok(())
 }

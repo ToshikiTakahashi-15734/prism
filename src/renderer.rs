@@ -1,5 +1,7 @@
 use crate::analyzer::{Analysis, Category, RiskLevel};
 use crate::fetcher::{PrSummary, PullRequest};
+use crate::inspect::InspectionResult;
+use crate::perspective::Perspective;
 use colored::*;
 
 const BAR_WIDTH: usize = 30;
@@ -237,6 +239,122 @@ pub fn render_list(prs: &[PrSummary], state: &str) {
             milestone.bright_yellow(),
             aw = author_width + 1,
         );
+    }
+    println!();
+}
+
+pub fn render_inspection(perspective: &Perspective, result: &InspectionResult) {
+    println!(
+        "  {}",
+        "── LLM 観点分析 ────────────────────────────".bright_blue()
+    );
+    println!(
+        "  {} {}    {} {}    {} {}",
+        "観点:".dimmed(),
+        perspective.effective_name().bright_magenta().bold(),
+        "モデル:".dimmed(),
+        result.model.bright_cyan(),
+        "prompt:".dimmed(),
+        format!("{}文字", result.prompt_chars).dimmed(),
+    );
+    if !result.included_files.is_empty() {
+        println!(
+            "  {} {}",
+            "添付:".dimmed(),
+            format!(
+                "{} ファイル ({})",
+                result.included_files.len(),
+                result.included_files.join(", ")
+            )
+            .dimmed(),
+        );
+    }
+    println!();
+
+    for line in result.answer.trim().lines() {
+        println!("  {} {}", "│".bright_blue(), line);
+    }
+    println!();
+}
+
+pub fn render_perspective_list(perspectives: &[Perspective]) {
+    let bar = "═".repeat(70);
+    println!();
+    println!("{}", bar.bright_cyan());
+    println!(
+        "  {}  {}  {}",
+        "PRISM".bright_magenta().bold(),
+        "観点一覧".bright_white().bold(),
+        format!("({} 件)", perspectives.len()).dimmed(),
+    );
+    println!("{}", bar.bright_cyan());
+    println!();
+
+    if perspectives.is_empty() {
+        println!(
+            "  {}",
+            "観点がまだありません。`prism perspectives new <名前>` で作成してください".dimmed()
+        );
+        println!();
+        return;
+    }
+
+    let name_width = perspectives
+        .iter()
+        .map(|p| p.effective_name().chars().count())
+        .max()
+        .unwrap_or(8);
+
+    for p in perspectives {
+        println!(
+            "  {:<nw$}  {}",
+            p.effective_name().bright_yellow(),
+            p.description().dimmed(),
+            nw = name_width,
+        );
+    }
+    println!();
+}
+
+pub fn render_perspective_show(perspective: &Perspective) {
+    let bar = "═".repeat(70);
+    println!();
+    println!("{}", bar.bright_cyan());
+    println!(
+        "  {}  {}  {}",
+        "PRISM".bright_magenta().bold(),
+        format!("観点: {}", perspective.effective_name())
+            .bright_white()
+            .bold(),
+        format!("({})", perspective.path.display()).dimmed(),
+    );
+    println!("{}", bar.bright_cyan());
+    println!();
+    println!("  {} {}", "説明:".dimmed(), perspective.description());
+    if let Some(model) = &perspective.frontmatter.model {
+        println!("  {} {}", "モデル:".dimmed(), model.bright_cyan());
+    }
+    println!(
+        "  {} include_files={} include_readme={} include_tree={}",
+        "オプション:".dimmed(),
+        perspective.frontmatter.include_files,
+        perspective.frontmatter.include_readme,
+        perspective.frontmatter.include_tree,
+    );
+    if !perspective.frontmatter.target_categories.is_empty() {
+        println!(
+            "  {} {}",
+            "対象カテゴリ:".dimmed(),
+            perspective.frontmatter.target_categories.join(", ")
+        );
+    }
+    println!();
+    println!(
+        "  {}",
+        "── プロンプト本文 ─────────────────────────".bright_blue()
+    );
+    for line in perspective.body.trim().lines() {
+        println!("  {} {}", "│".bright_blue(), line);
     }
     println!();
 }

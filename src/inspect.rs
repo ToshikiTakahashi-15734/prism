@@ -1,0 +1,311 @@
+use crate::analyzer::{Analysis, Category, classify};
+use crate::config::Config;
+use crate::fetcher::{self, PullRequest};
+use crate::llm::{ChatMessage, OllamaClient};
+use crate::perspective::Perspective;
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct InspectionInput<'a> {
+    pub pr: &'a PullRequest,
+    pub analysis: &'a Analysis<'a>,
+    pub perspective: &'a Perspective,
+    pub config: &'a Config,
+}
+
+pub struct InspectionResult {
+    pub model: String,
+    pub answer: String,
+    pub prompt_chars: usize,
+    pub included_files: Vec<String>,
+}
+
+pub fn run(input: InspectionInput) -> Result<InspectionResult> {
+    let prompt = build_user_prompt(&input)?;
+    let prompt_chars = prompt.user.chars().count();
+
+    let client = OllamaClient::new(&input.config.llm)?
+        .with_model(input.perspective.frontmatter.model.as_deref());
+
+    let messages = vec![
+        ChatMessage::system(system_prompt(input.perspective)),
+        ChatMessage::user(&prompt.user),
+    ];
+
+    let answer = client.chat(&messages)?;
+
+    Ok(InspectionResult {
+        model: client.model_name().to_string(),
+        answer,
+        prompt_chars,
+        included_files: prompt.included_files,
+    })
+}
+
+fn system_prompt(p: &Perspective) -> String {
+    format!(
+        "あなたはGitHub Pull Requestのコードレビュアーです。\n\
+         以下の『観点』に厳密に従ってPRをレビューしてください。\n\
+         憶測でファイルや関数の存在を断定せず、提示された情報の範囲で答えてください。\n\
+         日本語で簡潔に出力してください。\n\
+         \n\
+         === 観点: {} ===\n{}",
+        p.effective_name(),
+        p.body.trim(),
+    )
+}
+
+struct PromptParts {
+    user: String,
+    included_files: Vec<String>,
+}
+
+fn build_user_prompt(input: &InspectionInput) -> Result<PromptParts> {
+    let mut buf = String::new();
+    let mut included_files = Vec::new();
+
+    buf.push_str("# PR メタ情報\n");
+    buf.push_str(&format!("- 番号: #{}\n", input.pr.number));
+    buf.push_str(&format!("- タイトル: {}\n", input.pr.title));
+    buf.push_str(&format!("- 作成者: @{}\n", input.pr.author.login));
+    buf.push_str(&format!(
+        "- ブランチ: {} <- {}\n",
+        input.pr.base_ref, input.pr.head_ref
+    ));
+    buf.push_str(&format!("- 状態: {}\n", input.pr.state));
+    buf.push_str(&format!(
+        "- 変更ファイル: {} / +{} -{}\n",
+        input.pr.changed_files, input.pr.additions, input.pr.deletions
+    ));
+    if !input.pr.body.trim().is_empty() {
+        buf.push_str("\n## PR本文\n");
+        buf.push_str(input.pr.body.trim());
+        buf.push('\n');
+    }
+
+    buf.push_str("\n# 変更カテゴリ別内訳\n");
+    for (cat, stat) in &input.analysis.by_category {
+        buf.push_str(&format!(
+            "- {}: files={}, +{} -{}\n",
+            cat.label(),
+            stat.files,
+            stat.additions,
+            stat.deletions
+        ));
+    }
+
+    buf.push_str("\n# 変更ファイル一覧(churn順)\n");
+    for cf in input.analysis.files.iter().take(30) {
+        buf.push_str(&format!(
+            "- [{}] {} (+{}, -{})\n",
+            cf.category.label(),
+            cf.file.path,
+            cf.file.additions,
+            cf.file.deletions
+        ));
+    }
+
+    let diff = match fetcher::fetch_diff(&input.pr.number.to_string()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("warning: diff の取得に失敗しました: {}", e);
+            String::new()
+        }
+    };
+    if !diff.is_empty() {
+        let max = 40_000usize;
+        buf.push_str("\n# Diff\n```diff\n");
+        if diff.len() > max {
+            buf.push_str(&diff[..max]);
+            buf.push_str("\n... (truncated)\n");
+        } else {
+            buf.push_str(&diff);
+        }
+        buf.push_str("\n```\n");
+    }
+
+    let repo_root = git_repo_root();
+
+    if input.perspective.frontmatter.include_readme {
+        if let Some(readme) = find_readme(repo_root.as_deref()) {
+            if let Ok(content) = std::fs::read_to_string(&readme) {
+                let snippet = truncate(&content, 4_000);
+                buf.push_str("\n# README (抜粋)\n```markdown\n");
+                buf.push_str(&snippet);
+                buf.push_str("\n```\n");
+            }
+        }
+    }
+
+    if input.perspective.frontmatter.include_tree {
+        if let Some(tree) = git_ls_files(repo_root.as_deref()) {
+            let snippet = truncate(&tree, 4_000);
+            buf.push_str("\n# リポジトリ構造 (git ls-files 抜粋)\n```\n");
+            buf.push_str(&snippet);
+            buf.push_str("\n```\n");
+        }
+    }
+
+    if input.perspective.frontmatter.include_files {
+        let target_cats = target_categories(&input.perspective.frontmatter.target_categories);
+        let max_files = input.config.llm.max_files;
+        let max_bytes = input.config.llm.max_file_bytes;
+
+        let candidates: Vec<&str> = input
+            .analysis
+            .files
+            .iter()
+            .filter(|cf| target_cats.is_empty() || target_cats.contains(&cf.category))
+            .map(|cf| cf.file.path.as_str())
+            .take(max_files)
+            .collect();
+
+        if !candidates.is_empty() {
+            buf.push_str("\n# 変更ファイル本体(抜粋)\n");
+            for path in candidates {
+                let content = fetch_file_content(path, repo_root.as_deref(), &input.pr.head_ref);
+                let Some(content) = content else { continue };
+                let snippet = truncate(&content, max_bytes);
+                included_files.push(path.to_string());
+                let lang = lang_hint(path);
+                buf.push_str(&format!("\n## {}\n```{}\n", path, lang));
+                buf.push_str(&snippet);
+                buf.push_str("\n```\n");
+            }
+        }
+    }
+
+    Ok(PromptParts {
+        user: buf,
+        included_files,
+    })
+}
+
+fn target_categories(names: &[String]) -> Vec<Category> {
+    names
+        .iter()
+        .filter_map(|n| match n.to_lowercase().as_str() {
+            "logic" => Some(Category::Logic),
+            "test" => Some(Category::Test),
+            "docs" => Some(Category::Docs),
+            "config" => Some(Category::Config),
+            "style" => Some(Category::Style),
+            "build" => Some(Category::Build),
+            "asset" => Some(Category::Asset),
+            "other" => Some(Category::Other),
+            _ => None,
+        })
+        .collect()
+}
+
+fn git_repo_root() -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+fn find_readme(root: Option<&Path>) -> Option<PathBuf> {
+    let root = root?;
+    for name in ["README.md", "README.mdx", "Readme.md", "readme.md", "README"] {
+        let p = root.join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn git_ls_files(root: Option<&Path>) -> Option<String> {
+    let root = root?;
+    let out = Command::new("git")
+        .args(["ls-files"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn fetch_file_content(path: &str, root: Option<&Path>, head_ref: &str) -> Option<String> {
+    if let Some(root) = root {
+        let local = root.join(path);
+        if local.exists() {
+            if let Ok(s) = std::fs::read_to_string(&local) {
+                return Some(s);
+            }
+        }
+        if let Some(content) = git_show(root, head_ref, path) {
+            return Some(content);
+        }
+    }
+    None
+}
+
+fn git_show(root: &Path, head_ref: &str, path: &str) -> Option<String> {
+    let spec = format!("{}:{}", head_ref, path);
+    let out = Command::new("git")
+        .args(["show", &spec])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn truncate(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 32);
+    out.push_str(&s[..end]);
+    out.push_str("\n... (truncated)");
+    out
+}
+
+fn lang_hint(path: &str) -> &'static str {
+    let cat = classify(path);
+    match cat {
+        Category::Logic => match Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+        {
+            "rs" => "rust",
+            "ts" | "tsx" => "typescript",
+            "js" | "jsx" => "javascript",
+            "go" => "go",
+            "py" => "python",
+            "rb" => "ruby",
+            "java" => "java",
+            "kt" => "kotlin",
+            "swift" => "swift",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "hpp" => "cpp",
+            "cs" => "csharp",
+            "php" => "php",
+            _ => "",
+        },
+        Category::Config => "yaml",
+        Category::Style => "css",
+        _ => "",
+    }
+}
