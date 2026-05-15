@@ -12,6 +12,8 @@ pub struct InspectionInput<'a> {
     pub analysis: &'a Analysis<'a>,
     pub perspective: &'a Perspective,
     pub config: &'a Config,
+    /// 既に取得済みの diff があれば渡す。None の場合は `gh pr diff` を呼ぶ。
+    pub diff: Option<&'a str>,
 }
 
 pub struct InspectionResult {
@@ -91,7 +93,7 @@ fn build_user_prompt(input: &InspectionInput) -> Result<PromptParts> {
     buf.push_str(&format!("- 状態: {}\n", input.pr.state));
     if !input.pr.body.trim().is_empty() {
         buf.push_str("\n## PR本文\n");
-        buf.push_str(input.pr.body.trim());
+        buf.push_str(&truncate(input.pr.body.trim(), 4_000));
         buf.push('\n');
     }
 
@@ -117,12 +119,19 @@ fn build_user_prompt(input: &InspectionInput) -> Result<PromptParts> {
         ));
     }
 
-    let diff = match fetcher::fetch_diff(&input.pr.number.to_string()) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("warning: diff の取得に失敗しました: {}", e);
-            String::new()
-        }
+    let diff_owned;
+    let diff: &str = match input.diff {
+        Some(d) => d,
+        None => match fetcher::fetch_diff(&input.pr.number.to_string()) {
+            Ok(d) => {
+                diff_owned = d;
+                diff_owned.as_str()
+            }
+            Err(e) => {
+                eprintln!("warning: diff の取得に失敗しました: {}", e);
+                ""
+            }
+        },
     };
     if !diff.is_empty() {
         let max = input.config.llm.max_diff_bytes;
@@ -259,18 +268,35 @@ fn git_ls_files(root: Option<&Path>) -> Option<String> {
 }
 
 fn fetch_file_content(path: &str, root: Option<&Path>, head_ref: &str) -> Option<String> {
-    if let Some(root) = root {
+    let root = root?;
+    // head_ref が現在のHEADと同じ場合に限りローカルファイルを使う。
+    // それ以外は別PRを分析している可能性が高く、ローカル内容を渡すと
+    // LLMに嘘の前提を与えるため、必ず head_ref のオブジェクトを引く。
+    if current_head_matches(root, head_ref) {
         let local = root.join(path);
-        if local.exists() {
-            if let Ok(s) = std::fs::read_to_string(&local) {
-                return Some(s);
-            }
-        }
-        if let Some(content) = git_show(root, head_ref, path) {
-            return Some(content);
+        if let Ok(s) = std::fs::read_to_string(&local) {
+            return Some(s);
         }
     }
-    None
+    git_show(root, head_ref, path)
+}
+
+fn current_head_matches(root: &Path, head_ref: &str) -> bool {
+    let resolve = |spec: &str| -> Option<String> {
+        let out = Command::new("git")
+            .args(["rev-parse", "--verify", spec])
+            .current_dir(root)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    match (resolve("HEAD"), resolve(head_ref)) {
+        (Some(a), Some(b)) => !a.is_empty() && a == b,
+        _ => false,
+    }
 }
 
 fn git_show(root: &Path, head_ref: &str, path: &str) -> Option<String> {

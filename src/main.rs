@@ -57,6 +57,10 @@ enum Commands {
         /// 選択後の分析にLLM観点分析を含める
         #[arg(long, value_name = "NAME")]
         perspective: Option<String>,
+
+        /// 選択後の分析でdiff本文も表示する
+        #[arg(long)]
+        with_diff: bool,
     },
 
     /// 観点(perspective)を管理する
@@ -99,6 +103,12 @@ enum PerspectiveCmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // stdout が tty でない場合は ANSI escape を抑止する (パイプ/リダイレクト対策)。
+    // `NO_COLOR` 環境変数は colored crate 側がデフォルト尊重する。
+    if !std::io::stdout().is_terminal() {
+        colored::control::set_override(false);
+    }
+
     match cli.command {
         Some(Commands::List {
             state,
@@ -107,6 +117,7 @@ fn main() -> Result<()> {
             no_pick,
             checkout,
             perspective,
+            with_diff,
         }) => run_list(
             &state,
             limit,
@@ -114,6 +125,7 @@ fn main() -> Result<()> {
             no_pick,
             checkout,
             perspective.as_deref(),
+            with_diff,
         ),
         Some(Commands::Perspectives { action }) => run_perspective_cmd(action),
         None => {
@@ -135,6 +147,7 @@ fn run_list(
     no_pick: bool,
     checkout: bool,
     perspective_name: Option<&str>,
+    with_diff: bool,
 ) -> Result<()> {
     let prs = fetcher::fetch_pr_list(state, limit, author)?;
 
@@ -176,7 +189,7 @@ fn run_list(
     };
 
     let target = prs[idx].number.to_string();
-    run_analyze(&target, false, perspective_name)?;
+    run_analyze(&target, with_diff, perspective_name)?;
 
     if checkout {
         fetcher::checkout_pr(&target)?;
@@ -192,6 +205,19 @@ fn run_analyze(target: &str, with_diff: bool, perspective_name: Option<&str>) ->
 
     renderer::render(&pr, &analysis, risk);
 
+    // diff が必要なら一度だけ取得して共有する
+    let diff = if with_diff || perspective_name.is_some() {
+        match fetcher::fetch_diff(target) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("warning: diff の取得に失敗しました: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(name) = perspective_name {
         let cfg = config::load()?;
         let p = perspective::load(name)?;
@@ -205,14 +231,16 @@ fn run_analyze(target: &str, with_diff: bool, perspective_name: Option<&str>) ->
             analysis: &analysis,
             perspective: &p,
             config: &cfg,
+            diff: diff.as_deref(),
         })?;
         renderer::render_inspection(&p, &result);
     }
 
     if with_diff {
-        let diff = fetcher::fetch_diff(target)?;
-        println!("── Diff ──────────────────────────────────────");
-        println!("{}", diff);
+        if let Some(d) = diff.as_deref() {
+            println!("── Diff ──────────────────────────────────────");
+            println!("{}", d);
+        }
     }
 
     Ok(())
